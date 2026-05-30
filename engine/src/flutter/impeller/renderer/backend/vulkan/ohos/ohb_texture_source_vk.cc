@@ -20,9 +20,6 @@ using ONBProperties = vk::StructureChain<vk::NativeBufferPropertiesOHOS,
                                          vk::NativeBufferFormatPropertiesOHOS>;
 
 static PixelFormat ToPixelFormat(int32_t format) {
-  if (format < 0 || format > NATIVEBUFFER_PIXEL_FMT_RGBA_1010102) {
-    return PixelFormat::kR8G8B8A8UNormInt;
-  }
   OH_NativeBuffer_Format format_spec =
       static_cast<OH_NativeBuffer_Format>(format);
   switch (format_spec) {
@@ -30,6 +27,10 @@ static PixelFormat ToPixelFormat(int32_t format) {
       return PixelFormat::kR8G8B8A8UNormInt;
     case OH_NativeBuffer_Format::NATIVEBUFFER_PIXEL_FMT_BGRA_8888:
       return PixelFormat::kB8G8R8A8UNormInt;
+    case OH_NativeBuffer_Format::NATIVEBUFFER_PIXEL_FMT_RGBA16_FLOAT:
+      return PixelFormat::kR16G16B16A16Float;
+    case OH_NativeBuffer_Format::NATIVEBUFFER_PIXEL_FMT_RGBA_1010102:
+      return PixelFormat::kB10G10R10A2UNorm;
     default:
       // Not understood by the rest of Impeller. Use a placeholder but create
       // the native image and image views using the right external format.
@@ -39,7 +40,8 @@ static PixelFormat ToPixelFormat(int32_t format) {
 }
 
 static TextureDescriptor CreateTextureDescriptorFromNativeWindowBuffer(
-    OHNativeWindowBuffer* native_window_buffer) {
+    OHNativeWindowBuffer* native_window_buffer,
+    TextureColorSpace color_space) {
   OH_NativeBuffer_Config nativebuffer_config;
   OH_NativeBuffer* native_buffer;
   TextureDescriptor descriptor;
@@ -56,6 +58,7 @@ static TextureDescriptor CreateTextureDescriptorFromNativeWindowBuffer(
       ISize{nativebuffer_config.width, nativebuffer_config.height};
   descriptor.storage_mode = StorageMode::kDevicePrivate;
   descriptor.type = TextureType::kTexture2D;
+  descriptor.color_space = color_space;
   descriptor.mip_count = 1;
   descriptor.sample_count = SampleCount::kCount1;
   descriptor.compression_type = CompressionType::kLossless;
@@ -217,9 +220,11 @@ static vk::UniqueImageView CreateVkImageView(
 
 OHBTextureSourceVK::OHBTextureSourceVK(
     const std::shared_ptr<ContextVK>& context,
-    OHNativeWindowBuffer* native_window_buffer)
-    : TextureSourceVK(
-          CreateTextureDescriptorFromNativeWindowBuffer(native_window_buffer)) {
+    OHNativeWindowBuffer* native_window_buffer,
+    TextureColorSpace color_space)
+    : TextureSourceVK(CreateTextureDescriptorFromNativeWindowBuffer(
+          native_window_buffer,
+          color_space)) {
   is_valid_ = false;
   if (!native_window_buffer) {
     return;
@@ -255,7 +260,7 @@ OHBTextureSourceVK::OHBTextureSourceVK(
     return;
   }
 
-  auto device_memory = AllocateDeviceMemorty(context, image_.get(),
+  auto device_memory = AllocateDeviceMemorty(context, image.get(),
                                              native_buffer, onb_props.get());
   if (!device_memory) {
     FML_LOG(ERROR) << "allocateDeviceMemorty failed";

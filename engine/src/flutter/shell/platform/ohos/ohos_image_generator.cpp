@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -40,6 +41,118 @@
 std::atomic<size_t> flutter::OHOSImageGenerator::total_cached_bytes_{0};
 
 namespace flutter {
+
+namespace {
+
+std::optional<int32_t> OhosPixelFormatFromSkColorType(
+    SkColorType color_type) {
+  switch (color_type) {
+    case kRGBA_8888_SkColorType:
+      return PIXEL_FORMAT_RGBA_8888;
+    case kBGRA_8888_SkColorType:
+      return PIXEL_FORMAT_BGRA_8888;
+    case kRGBA_F16_SkColorType:
+      return PIXEL_FORMAT_RGBA_F16;
+    default:
+      return std::nullopt;
+  }
+}
+
+const char* OhosColorSpaceName(int32_t color_space) {
+  switch (static_cast<ColorSpaceName>(color_space)) {
+    case NONE:
+      return "NONE";
+    case ADOBE_RGB:
+      return "ADOBE_RGB";
+    case DCI_P3:
+      return "DCI_P3";
+    case DISPLAY_P3:
+      return "DISPLAY_P3";
+    case SRGB:
+      return "SRGB";
+    case CUSTOM:
+      return "CUSTOM";
+    case BT709:
+      return "BT709";
+    case BT601_EBU:
+      return "BT601_EBU";
+    case BT601_SMPTE_C:
+      return "BT601_SMPTE_C";
+    case BT2020_HLG:
+      return "BT2020_HLG";
+    case BT2020_PQ:
+      return "BT2020_PQ";
+    case P3_HLG:
+      return "P3_HLG";
+    case P3_PQ:
+      return "P3_PQ";
+    case ADOBE_RGB_LIMIT:
+      return "ADOBE_RGB_LIMIT";
+    case DISPLAY_P3_LIMIT:
+      return "DISPLAY_P3_LIMIT";
+    case SRGB_LIMIT:
+      return "SRGB_LIMIT";
+    case BT709_LIMIT:
+      return "BT709_LIMIT";
+    case BT601_EBU_LIMIT:
+      return "BT601_EBU_LIMIT";
+    case BT601_SMPTE_C_LIMIT:
+      return "BT601_SMPTE_C_LIMIT";
+    case BT2020_HLG_LIMIT:
+      return "BT2020_HLG_LIMIT";
+    case BT2020_PQ_LIMIT:
+      return "BT2020_PQ_LIMIT";
+    case P3_HLG_LIMIT:
+      return "P3_HLG_LIMIT";
+    case P3_PQ_LIMIT:
+      return "P3_PQ_LIMIT";
+    case LINEAR_P3:
+      return "LINEAR_P3";
+    case LINEAR_SRGB:
+      return "LINEAR_SRGB";
+    case LINEAR_BT2020:
+      return "LINEAR_BT2020";
+    default:
+      return "UNKNOWN";
+  }
+}
+
+#if IMPELLER_SUPPORTS_RENDERING
+impeller::TextureColorSpace OhosColorSpaceToTextureColorSpace(
+    int32_t color_space) {
+  switch (static_cast<ColorSpaceName>(color_space)) {
+    case DISPLAY_P3:
+    case DCI_P3:
+    case P3_HLG:
+    case P3_PQ:
+    case LINEAR_P3:
+      return impeller::TextureColorSpace::kDisplayP3;
+    case ADOBE_RGB:
+    case BT2020_HLG:
+    case BT2020_PQ:
+    case LINEAR_BT2020:
+      return impeller::TextureColorSpace::kExtendedSRGB;
+    case NONE:
+    case SRGB:
+    case CUSTOM:
+    case BT709:
+    case LINEAR_SRGB:
+    default:
+      return impeller::TextureColorSpace::kSRGB;
+  }
+}
+#endif  // IMPELLER_SUPPORTS_RENDERING
+
+bool IsPixelmapAlphaCompatibleWithTarget(SkAlphaType target_alpha_type,
+                                         int32_t pixelmap_alpha_type) {
+  if (pixelmap_alpha_type == PIXELMAP_ALPHA_TYPE_UNPREMULTIPLIED &&
+      target_alpha_type != kUnpremul_SkAlphaType) {
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
 
 #if IMPELLER_SUPPORTS_RENDERING
 namespace {
@@ -119,7 +232,8 @@ class OhosExternalTextureSourceImpl final : public ExternalTextureSource {
     }
 
     auto texture_source = std::make_shared<impeller::OHBTextureSourceVK>(
-        context_vk, holder->window_buffer);
+        context_vk, holder->window_buffer,
+        OhosColorSpaceToTextureColorSpace(pixelmap_->color_space_));
     if (!texture_source->IsValid()) {
       FML_DLOG(WARNING)
           << "OHOS DMA: OHBTextureSourceVK rejected the native buffer ("
@@ -135,6 +249,12 @@ class OhosExternalTextureSourceImpl final : public ExternalTextureSource {
     label << "ui.Image(OHOS DMABuf " << pixelmap_->width_ << "x"
           << pixelmap_->height_ << ")";
     texture->SetLabel(label.str());
+    FML_LOG(INFO) << "OHOS DMA: Vulkan external texture created "
+                  << pixelmap_->width_ << "x" << pixelmap_->height_
+                  << " format=" << pixelmap_->pixel_format_
+                  << " alpha=" << pixelmap_->alpha_type_
+                  << " color_space=" << pixelmap_->color_space_ << " ("
+                  << OhosColorSpaceName(pixelmap_->color_space_) << ")";
     return texture;
   }
 
@@ -170,7 +290,7 @@ class OhosImageSourceLoader {
                                                IMAGE_ALLOCATOR_TYPE allocator,
                                                OH_PixelmapNative** pixelmap);
 
-  private:
+   private:
     static constexpr char IMAGE_SOURCE_LIB_NAME[] = "libimage_source.so";
     std::unique_ptr<flutter::DynamicLibraryLoader> loader_;
     CreateFromDataWithUserBufferFunc createFromDataWithUserBufferFunc_ = nullptr;
@@ -403,7 +523,7 @@ bool OHOSImageGenerator::GetPixels(const SkImageInfo& info,
   }
 
   if (image_pixelmap == nullptr) {
-    image_pixelmap = CreatePixelMap(info.width(), info.height(), frame_index);
+    image_pixelmap = CreatePixelMap(info, frame_index);
   }
 
   if (image_pixelmap) {
@@ -447,38 +567,88 @@ bool OHOSImageGenerator::GetPixels(const SkImageInfo& info,
 #if IMPELLER_SUPPORTS_RENDERING
 std::unique_ptr<ExternalTextureSource>
 OHOSImageGenerator::CreateExternalTextureSource(
-    const SkISize& decode_dimensions,
+    const SkImageInfo& target_info,
     unsigned int frame_index,
     std::optional<unsigned int> prior_frame) {
   if (frame_count_ != 1 || prior_frame.has_value()) {
+    FML_LOG(INFO) << "OHOS DMA: regular path selected, animated/prior-frame "
+                  << to_string();
     return nullptr;
   }
-  if (decode_dimensions.isEmpty() || image_source_ == nullptr) {
+  if (target_info.isEmpty() || image_source_ == nullptr) {
+    FML_LOG(INFO) << "OHOS DMA: regular path selected, invalid target/source "
+                  << to_string();
+    return nullptr;
+  }
+  if (is_hdr_) {
+    FML_LOG(INFO) << "OHOS DMA: regular path selected, HDR source "
+                  << to_string();
     return nullptr;
   }
   auto loader = OhosImageSourceLoader::GetInstance();
-  if (!loader || !loader->HasPixelmapAllocator() || is_hdr_) {
+  if (!loader || !loader->HasPixelmapAllocator()) {
+    FML_LOG(INFO) << "OHOS DMA: regular path selected, DMA allocator "
+                     "unavailable "
+                  << to_string();
+    return nullptr;
+  }
+  const std::optional<int32_t> requested_pixel_format =
+      OhosPixelFormatFromSkColorType(target_info.colorType());
+  if (!requested_pixel_format.has_value()) {
+    FML_LOG(INFO) << "OHOS DMA: regular path selected, unsupported target "
+                     "SkColorType "
+                  << static_cast<int>(target_info.colorType()) << " "
+                  << to_string();
     return nullptr;
   }
   TRACE_EVENT1("flutter", "Image", "CreateExternalTextureSourceOHOS",
                to_string().c_str());
 
-  auto pixelmap = CreatePixelMap(decode_dimensions.width(),
-                                 decode_dimensions.height(),
-                                 static_cast<int>(frame_index),
-                                 /*prefer_dma=*/true);
+  FML_LOG(INFO) << "OHOS DMA: requesting DMA pixelmap " << target_info.width()
+                << "x" << target_info.height()
+                << " sk_color_type="
+                << static_cast<int>(target_info.colorType())
+                << " sk_alpha_type="
+                << static_cast<int>(target_info.alphaType())
+                << " pixel_format=" << requested_pixel_format.value()
+                << " " << to_string();
+
+  auto pixelmap =
+      CreatePixelMap(target_info, static_cast<int>(frame_index),
+                     /*prefer_dma=*/true);
   if (!pixelmap || !pixelmap->IsValid() ||
       pixelmap->allocator_type_ != IMAGE_ALLOCATOR_TYPE_DMA) {
     return nullptr;
   }
-  if (static_cast<int>(pixelmap->width_) != decode_dimensions.width() ||
-      static_cast<int>(pixelmap->height_) != decode_dimensions.height()) {
+  if (static_cast<int>(pixelmap->width_) != target_info.width() ||
+      static_cast<int>(pixelmap->height_) != target_info.height()) {
     FML_DLOG(WARNING) << "OHOS DMA: pixelmap actual size " << pixelmap->width_
                       << "x" << pixelmap->height_ << " != requested "
-                      << decode_dimensions.width() << "x"
-                      << decode_dimensions.height() << "; falling back";
+                      << target_info.width() << "x" << target_info.height()
+                      << "; falling back";
     return nullptr;
   }
+  if (pixelmap->pixel_format_ != requested_pixel_format.value()) {
+    FML_LOG(INFO) << "OHOS DMA: regular path selected, pixel format mismatch "
+                  << "expected=" << requested_pixel_format.value()
+                  << " actual=" << pixelmap->pixel_format_ << " "
+                  << to_string();
+    return nullptr;
+  }
+  if (!IsPixelmapAlphaCompatibleWithTarget(target_info.alphaType(),
+                                           pixelmap->alpha_type_)) {
+    FML_LOG(INFO) << "OHOS DMA: regular path selected, alpha type mismatch "
+                  << "target=" << static_cast<int>(target_info.alphaType())
+                  << " actual=" << pixelmap->alpha_type_ << " "
+                  << to_string();
+    return nullptr;
+  }
+  FML_LOG(INFO) << "OHOS DMA: external texture source accepted "
+                << pixelmap->width_ << "x" << pixelmap->height_
+                << " format=" << pixelmap->pixel_format_
+                << " alpha=" << pixelmap->alpha_type_
+                << " color_space=" << pixelmap->color_space_ << " ("
+                << OhosColorSpaceName(pixelmap->color_space_) << ")";
   return std::make_unique<OhosExternalTextureSourceImpl>(std::move(pixelmap));
 }
 #endif  // IMPELLER_SUPPORTS_RENDERING
@@ -527,10 +697,18 @@ std::shared_ptr<ImageGenerator> OHOSImageGenerator::MakeFromData(
 }
 
 std::shared_ptr<OHOSImageGenerator::PixelMapOHOS>
-OHOSImageGenerator::CreatePixelMap(int width,
-                                   int height,
+OHOSImageGenerator::CreatePixelMap(const SkImageInfo& target_info,
                                    int frame_index,
                                    bool prefer_dma) {
+  const std::optional<int32_t> requested_pixel_format =
+      OhosPixelFormatFromSkColorType(target_info.colorType());
+  if (!requested_pixel_format.has_value()) {
+    FML_LOG(ERROR) << "Create Pixelmap unsupported SkColorType:"
+                   << static_cast<int>(target_info.colorType()) << " "
+                   << to_string();
+    return nullptr;
+  }
+
   OH_DecodingOptions* opts = nullptr;
   Image_ErrorCode err_code = OH_DecodingOptions_Create(&opts);
   if (err_code != IMAGE_SUCCESS || opts == nullptr) {
@@ -538,31 +716,46 @@ OHOSImageGenerator::CreatePixelMap(int width,
     return nullptr;
   }
 
-  Image_Size size = {(uint32_t)width, (uint32_t)height};
+  Image_Size size = {static_cast<uint32_t>(target_info.width()),
+                     static_cast<uint32_t>(target_info.height())};
   OH_DecodingOptions_SetDesiredSize(opts, &size);
-  OH_DecodingOptions_SetPixelFormat(opts, PIXEL_FORMAT_RGBA_8888);
+  OH_DecodingOptions_SetPixelFormat(opts, requested_pixel_format.value());
   OH_DecodingOptions_SetRotate(opts, rotate_degree_);
 
-  // HDR requires the RGBA1010102 format and will need future support.
   OH_DecodingOptions_SetDesiredDynamicRange(opts, IMAGE_DYNAMIC_RANGE_SDR);
   OH_DecodingOptions_SetIndex(opts, frame_index);
 
   OH_PixelmapNative* pixelmap = nullptr;
   IMAGE_ALLOCATOR_TYPE actual_allocator = IMAGE_ALLOCATOR_TYPE_AUTO;
   auto loader = OhosImageSourceLoader::GetInstance();
-  if (prefer_dma && !is_hdr_ && loader && loader->HasPixelmapAllocator()) {
+  if (prefer_dma) {
+    if (is_hdr_) {
+      FML_LOG(INFO) << "OHOS DMA: regular path selected, HDR source "
+                    << to_string();
+      OH_DecodingOptions_Release(opts);
+      return nullptr;
+    }
+    if (!loader || !loader->HasPixelmapAllocator()) {
+      FML_LOG(INFO) << "OHOS DMA: regular path selected, DMA decode API "
+                       "unavailable "
+                    << to_string();
+      OH_DecodingOptions_Release(opts);
+      return nullptr;
+    }
     err_code = loader->CreatePixelmapUsingAllocator(
         image_source_, opts, IMAGE_ALLOCATOR_TYPE_DMA, &pixelmap);
     if (err_code == IMAGE_SUCCESS && pixelmap != nullptr) {
       actual_allocator = IMAGE_ALLOCATOR_TYPE_DMA;
     } else {
-      FML_DLOG(WARNING) << "OHOS DMA: CreatePixelmapUsingAllocator failed ("
-                        << err_code << "), falling back to legacy allocator "
-                        << to_string();
+      FML_LOG(INFO) << "OHOS DMA: CreatePixelmapUsingAllocator failed ("
+                    << err_code << "), regular path will decode "
+                    << to_string();
       if (pixelmap) {
         OH_PixelmapNative_Release(pixelmap);
         pixelmap = nullptr;
       }
+      OH_DecodingOptions_Release(opts);
+      return nullptr;
     }
   }
 
@@ -592,13 +785,17 @@ OHOSImageGenerator::CreatePixelMap(int width,
                   << std::to_string(image_pixelmap->height_) << " stride "
                   << std::to_string(image_pixelmap->row_stride_) << " format "
                   << std::to_string(image_pixelmap->pixel_format_)
+                  << " alpha " << std::to_string(image_pixelmap->alpha_type_)
+                  << " color_space " << std::to_string(colorspace_name)
+                  << " (" << OhosColorSpaceName(colorspace_name) << ")"
                   << " allocator "
                   << std::to_string(image_pixelmap->allocator_type_);
     return image_pixelmap;
   } else {
     FML_LOG(ERROR) << "Create Pixelmap from Image source failed:" << err_code
-                   << " request size:" << std::to_string(width) << "*"
-                   << std::to_string(height) << " " << to_string();
+                   << " request size:" << std::to_string(target_info.width())
+                   << "*" << std::to_string(target_info.height()) << " "
+                   << to_string();
     if (pixelmap) {
       OH_PixelmapNative_Release(pixelmap);
     }
@@ -628,6 +825,7 @@ OHOSImageGenerator::PixelMapOHOS::PixelMapOHOS(
   OH_PixelmapImageInfo_GetHeight(info, &height_);
   OH_PixelmapImageInfo_GetRowStride(info, &row_stride_);
   OH_PixelmapImageInfo_GetPixelFormat(info, &pixel_format_);
+  OH_PixelmapImageInfo_GetAlphaType(info, &alpha_type_);
   OH_PixelmapImageInfo_Release(info);
 }
 

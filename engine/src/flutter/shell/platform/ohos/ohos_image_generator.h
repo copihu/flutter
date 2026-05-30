@@ -38,6 +38,7 @@ class OHOSImageGenerator : public ImageGenerator {
     uint32_t height_ = 0;
     uint32_t row_stride_ = 0;
     int32_t pixel_format_ = 0;
+    int32_t alpha_type_ = 0;
     uint32_t color_space_ = 0;
     IMAGE_ALLOCATOR_TYPE allocator_type_ = IMAGE_ALLOCATOR_TYPE_AUTO;
 
@@ -92,7 +93,7 @@ class OHOSImageGenerator : public ImageGenerator {
 
 #if defined(FML_OS_OHOS) && IMPELLER_SUPPORTS_RENDERING
   std::unique_ptr<ExternalTextureSource> CreateExternalTextureSource(
-      const SkISize& decode_dimensions,
+      const SkImageInfo& target_info,
       unsigned int frame_index,
       std::optional<unsigned int> prior_frame) override;
 #endif  // FML_OS_OHOS && IMPELLER_SUPPORTS_RENDERING
@@ -128,8 +129,7 @@ class OHOSImageGenerator : public ImageGenerator {
   std::map<uint32_t, std::shared_ptr<PixelMapOHOS>> cached_pixelmaps_;
   std::map<uint32_t, uint32_t> cached_colorspaces_;
 
-  std::shared_ptr<PixelMapOHOS> CreatePixelMap(int width,
-                                               int height,
+  std::shared_ptr<PixelMapOHOS> CreatePixelMap(const SkImageInfo& target_info,
                                                int frame_index,
                                                bool prefer_dma = false);
 

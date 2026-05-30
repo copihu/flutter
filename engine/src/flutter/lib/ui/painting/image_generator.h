@@ -169,7 +169,7 @@ class ImageGenerator {
   ///             decoded pixels in CPU memory. The default returns `nullptr`;
   ///             callers must then fall back to `GetPixels`.
   virtual std::unique_ptr<ExternalTextureSource> CreateExternalTextureSource(
-      const SkISize& decode_dimensions,
+      const SkImageInfo& target_info,
       unsigned int frame_index = 0,
       std::optional<unsigned int> prior_frame = std::nullopt) {
     return nullptr;

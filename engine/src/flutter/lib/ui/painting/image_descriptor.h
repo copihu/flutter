@@ -133,7 +133,7 @@ class ImageDescriptor : public RefCountedDartWrappable<ImageDescriptor> {
   ///             Returns `nullptr` if the generator does not implement the fast
   ///             path; callers must then fall back to `get_pixels`.
   std::unique_ptr<ExternalTextureSource> CreateExternalTextureSource(
-      const SkISize& decode_dimensions,
+      const SkImageInfo& target_info,
       unsigned int frame_index = 0,
       std::optional<unsigned int> prior_frame = std::nullopt) const;
 #endif  // FML_OS_OHOS && IMPELLER_SUPPORTS_RENDERING

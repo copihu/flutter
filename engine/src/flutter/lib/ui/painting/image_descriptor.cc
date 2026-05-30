@@ -221,13 +221,13 @@ bool ImageDescriptor::get_pixels(const SkPixmap& pixmap) const {
 #if defined(FML_OS_OHOS) && IMPELLER_SUPPORTS_RENDERING
 std::unique_ptr<ExternalTextureSource>
 ImageDescriptor::CreateExternalTextureSource(
-    const SkISize& decode_dimensions,
+    const SkImageInfo& target_info,
     unsigned int frame_index,
     std::optional<unsigned int> prior_frame) const {
   if (!generator_) {
     return nullptr;
   }
-  return generator_->CreateExternalTextureSource(decode_dimensions, frame_index,
+  return generator_->CreateExternalTextureSource(target_info, frame_index,
                                                  prior_frame);
 }
 #endif  // FML_OS_OHOS && IMPELLER_SUPPORTS_RENDERING

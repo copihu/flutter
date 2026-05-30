@@ -242,6 +242,63 @@ absl::StatusOr<SkImageInfo> CreateImageInfo(
   }
 }
 
+struct DecodePlan {
+  SkISize source_size;
+  SkISize target_size;
+  SkISize decode_size;
+  SkImageInfo base_image_info;
+  SkImageInfo decode_image_info;
+};
+
+SkImageInfo FinalizeImageInfoForUpload(const SkImageInfo& image_info) {
+  if (image_info.alphaType() == SkAlphaType::kUnpremul_SkAlphaType) {
+    return image_info.makeAlphaType(SkAlphaType::kPremul_SkAlphaType);
+  }
+  return image_info;
+}
+
+absl::StatusOr<DecodePlan> CreateDecodePlan(
+    ImageDescriptor* descriptor,
+    const ImageDecoder::Options& options,
+    impeller::ISize max_texture_size,
+    bool supports_wide_gamut) {
+  const SkISize source_size = SkISize::Make(descriptor->image_info().width,
+                                            descriptor->image_info().height);
+  const SkISize target_size =
+      SkISize::Make(std::min(max_texture_size.width,
+                             static_cast<int64_t>(options.target_width)),
+                    std::min(max_texture_size.height,
+                             static_cast<int64_t>(options.target_height)));
+
+  SkISize decode_size = source_size;
+  // Normally, [target_size] is equal to [source_size].
+  if (kNotScalePixels) {
+    decode_size =
+        SkISize::Make(std::min(static_cast<int32_t>(max_texture_size.width),
+                               decode_size.width()),
+                      std::min(static_cast<int32_t>(max_texture_size.height),
+                               decode_size.height()));
+  } else if (descriptor->is_compressed()) {
+    decode_size = descriptor->get_scaled_dimensions(std::max(
+        static_cast<float>(target_size.width()) / source_size.width(),
+        static_cast<float>(target_size.height()) / source_size.height()));
+  }
+
+  const SkImageInfo base_image_info =
+      ImageDescriptor::ToSkImageInfo(descriptor->image_info());
+  const absl::StatusOr<SkImageInfo> image_info = CreateImageInfo(
+      base_image_info, decode_size, supports_wide_gamut, options.target_format);
+  if (!image_info.ok()) {
+    return image_info.status();
+  }
+
+  return DecodePlan{.source_size = source_size,
+                    .target_size = target_size,
+                    .decode_size = decode_size,
+                    .base_image_info = base_image_info,
+                    .decode_image_info = image_info.value()};
+}
+
 struct DecodedBitmap {
   std::shared_ptr<SkBitmap> bitmap;
   std::shared_ptr<ImpellerAllocator> allocator;
@@ -471,39 +528,22 @@ ImageDecoderImpeller::DecompressTexture(
     };
   }
 
-  SkISize decode_size = source_size;
-  // Normally, [target_size] is equal to [source_size]
-  if (kNotScalePixels) {
-    decode_size =
-        SkISize::Make(std::min(static_cast<int32_t>(max_texture_size.width),
-                               decode_size.width()),
-                      std::min(static_cast<int32_t>(max_texture_size.height),
-                               decode_size.height()));
-  } else if (descriptor->is_compressed()) {
-    decode_size = descriptor->get_scaled_dimensions(std::max(
-        static_cast<float>(target_size.width()) / source_size.width(),
-        static_cast<float>(target_size.height()) / source_size.height()));
+  const absl::StatusOr<DecodePlan> plan = CreateDecodePlan(
+      descriptor, options, max_texture_size, supports_wide_gamut);
+  if (!plan.ok()) {
+    return plan.status();
   }
 
-  const SkImageInfo base_image_info =
-      ImageDescriptor::ToSkImageInfo(descriptor->image_info());
-  const absl::StatusOr<SkImageInfo> image_info = CreateImageInfo(
-      base_image_info, decode_size, supports_wide_gamut, options.target_format);
-
-  if (!image_info.ok()) {
-    return image_info.status();
-  }
-
-  if (!ToPixelFormat(image_info.value().colorType()).has_value()) {
+  if (!ToPixelFormat(plan->decode_image_info.colorType()).has_value()) {
     std::string decode_error =
         std::format("Codec pixel format is not supported (SkColorType={})",
-                    static_cast<int>(image_info.value().colorType()));
+                    static_cast<int>(plan->decode_image_info.colorType()));
     FML_DLOG(ERROR) << decode_error;
     return absl::InvalidArgumentError(decode_error);
   }
 
   absl::StatusOr<DecodedBitmap> decoded = DecodeToBitmap(
-      descriptor, image_info.value(), base_image_info, allocator);
+      descriptor, plan->decode_image_info, plan->base_image_info, allocator);
   if (!decoded.ok()) {
     return decoded.status();
   }
@@ -517,10 +557,10 @@ ImageDecoderImpeller::DecompressTexture(
   std::shared_ptr<ImpellerAllocator> bitmap_allocator =
       premultiplied->allocator;
 
-  if (source_size.width() > max_texture_size.width ||
-      source_size.height() > max_texture_size.height ||
+  if (plan->source_size.width() > max_texture_size.width ||
+      plan->source_size.height() > max_texture_size.height ||
       !capabilities->SupportsTextureToTextureBlits()) {
-    return ResizeOnCpu(bitmap, target_size, allocator);
+    return ResizeOnCpu(bitmap, plan->target_size, allocator);
   }
 
   std::shared_ptr<impeller::DeviceBuffer> buffer =
@@ -531,10 +571,10 @@ ImageDecoderImpeller::DecompressTexture(
   buffer->Flush();
 
   std::optional<SkImageInfo> resize_info =
-      bitmap->dimensions() == target_size
+      bitmap->dimensions() == plan->target_size
           ? std::nullopt
           : std::optional<SkImageInfo>(
-                image_info.value().makeDimensions(target_size));
+                plan->decode_image_info.makeDimensions(plan->target_size));
 
   absl::StatusOr<ImageDecoderImpeller::ImageInfo> decoded_image_info =
       ToImageInfo(bitmap->info());
@@ -823,46 +863,43 @@ void ImageDecoderImpeller::Decode(fml::RefPtr<ImageDescriptor> descriptor,
         // hand us a GPU-resident texture wrapping platform-owned memory. Any
         // failure silently falls through to the regular decompress + upload
         // path below.
-        if (raw_descriptor->is_compressed() &&
+        const bool ohos_dma_candidate =
+            raw_descriptor->is_compressed() &&
             context->GetBackendType() ==
-                impeller::Context::BackendType::kVulkan &&
-            !IsWideGamut(raw_descriptor->image_info().color_space.get())) {
-          const auto fast_max_size =
-              context->GetResourceAllocator()->GetMaxTextureSizeSupported();
-          const SkISize fast_target_size = SkISize::Make(
-              std::min(static_cast<int32_t>(fast_max_size.width),
-                       static_cast<int32_t>(options.target_width)),
-              std::min(static_cast<int32_t>(fast_max_size.height),
-                       static_cast<int32_t>(options.target_height)));
-
-          const SkISize source_dimensions = SkISize::Make(
-              raw_descriptor->image_info().width,
-              raw_descriptor->image_info().height);
-          SkISize decode_dimensions = source_dimensions;
-          if (kNotScalePixels) {
-            decode_dimensions = SkISize::Make(
-                std::min(static_cast<int32_t>(fast_max_size.width),
-                         decode_dimensions.width()),
-                std::min(static_cast<int32_t>(fast_max_size.height),
-                         decode_dimensions.height()));
-          } else if (raw_descriptor->should_resize(fast_target_size.width(),
-                                                   fast_target_size.height())) {
-            decode_dimensions = raw_descriptor->get_scaled_dimensions(std::max(
-                static_cast<float>(fast_target_size.width()) /
-                    source_dimensions.width(),
-                static_cast<float>(fast_target_size.height()) /
-                    source_dimensions.height()));
-          }
-
-          if (auto external_source =
-                  raw_descriptor->CreateExternalTextureSource(
-                      decode_dimensions)) {
-            if (auto texture =
-                    external_source->CreateImpellerTexture(context)) {
-              result(impeller::DlImageImpeller::Make(std::move(texture)),
-                     std::string());
-              return;
+                impeller::Context::BackendType::kVulkan;
+        const bool supports_wide_gamut =
+            wide_gamut_enabled &&
+            context->GetCapabilities()->SupportsExtendedRangeFormats();
+        auto ohos_max_size_supported =
+            context->GetResourceAllocator()->GetMaxTextureSizeSupported();
+        if (ohos_dma_candidate) {
+          const absl::StatusOr<DecodePlan> dma_plan = CreateDecodePlan(
+              raw_descriptor, options, ohos_max_size_supported,
+              supports_wide_gamut);
+          if (dma_plan.ok()) {
+            const SkImageInfo dma_target_info =
+                FinalizeImageInfoForUpload(dma_plan->decode_image_info);
+            if (dma_plan->decode_size == dma_plan->target_size) {
+              if (auto external_source =
+                      raw_descriptor->CreateExternalTextureSource(
+                          dma_target_info)) {
+                if (auto texture =
+                        external_source->CreateImpellerTexture(context)) {
+                  FML_LOG(INFO)
+                      << "OHOS DMA: zero-copy image decode path selected";
+                  result(impeller::DlImageImpeller::Make(std::move(texture)),
+                         std::string());
+                  return;
+                }
+              }
+            } else {
+              FML_LOG(INFO)
+                  << "OHOS DMA: regular path selected, target resize required";
             }
+          } else {
+            FML_LOG(INFO) << "OHOS DMA: regular path selected, decode plan "
+                             "unavailable: "
+                          << dma_plan.status().message();
           }
         }
 #endif  // FML_OS_OHOS && IMPELLER_SUPPORTS_RENDERING
